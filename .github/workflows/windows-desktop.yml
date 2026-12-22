@@ -5,98 +5,148 @@ on:
   push:
     branches: [main, master]
     paths:
-      - 'Folio-GitHub-Ready-Fixed.zip'
+      - 'Folio-GitHub-Ready.zip'
+      - 'src/**'
+      - 'public/**'
+      - 'desktop/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'next.config.ts'
       - '.github/workflows/windows-desktop.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: folio-windows-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-windows:
     runs-on: windows-2022
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Extract Folio source ZIP
+      - name: Prepare source files
         shell: pwsh
         run: |
-          $archive = Join-Path $PWD 'Folio-GitHub-Ready-Fixed.zip'
-          if (!(Test-Path $archive)) { throw "Upload Folio-GitHub-Ready-Fixed.zip to the repository root." }
-          $extract = Join-Path $env:RUNNER_TEMP 'folio-source'
-          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
-          Get-ChildItem -LiteralPath $extract -Force | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination $PWD -Recurse -Force
+          $archive = Join-Path $PWD 'Folio-GitHub-Ready.zip'
+          if (Test-Path $archive) {
+            Write-Host 'Using Folio-GitHub-Ready.zip as the source of truth.'
+            $extract = Join-Path $env:RUNNER_TEMP 'folio-source'
+            if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+            Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+            Get-ChildItem -LiteralPath $extract -Force |
+              Where-Object { $_.Name -ne '.github' } |
+              ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $PWD -Recurse -Force }
+          } else {
+            Write-Host 'No source ZIP found; using source files already committed to the repository.'
           }
-          if (!(Test-Path 'package.json')) { throw 'package.json was not found after extraction.' }
-          if (!(Test-Path 'desktop/Folio.cs')) { throw 'desktop/Folio.cs was not found after extraction.' }
+          foreach ($required in @('package.json', 'package-lock.json', 'next.config.ts', 'src/app/page.tsx', 'desktop/Folio.cs', 'desktop/installer.nsi')) {
+            if (!(Test-Path $required)) { throw "Required Folio source file is missing: $required" }
+          }
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22.18.0
           cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+
+      - name: Verify offline assets
+        shell: pwsh
+        run: |
+          node scripts/sync-assets.mjs
+          if (!(Test-Path 'public/pdf.worker.min.mjs')) { throw 'PDF.js worker was not created.' }
+          if (!(Test-Path 'public/favicon.ico')) { throw 'Folio icon is missing.' }
 
       - name: Build offline desktop web app
         shell: pwsh
         run: |
           $api = Join-Path $PWD 'src/app/api'
-          $disabled = Join-Path $env:RUNNER_TEMP 'folio-api-disabled'
+          $disabled = Join-Path $env:RUNNER_TEMP 'folio-api-routes-disabled'
+          if (!(Test-Path $api)) { throw "Expected API folder was not found: $api" }
           if (Test-Path $disabled) { Remove-Item $disabled -Recurse -Force }
-          if (Test-Path $api) { Move-Item $api $disabled }
+          Move-Item -LiteralPath $api -Destination $disabled
           try {
+            if (Test-Path (Join-Path $PWD 'src/app/api')) {
+              throw 'API folder is still inside src/app; refusing to run static export.'
+            }
             $env:NEXT_DESKTOP_BUILD = '1'
             npm run build
-            if (!(Test-Path 'out/index.html')) { throw 'Next.js did not create out/index.html' }
+            if ($LASTEXITCODE -ne 0) { throw 'Next.js desktop build failed.' }
+            if (!(Test-Path 'out/index.html')) { throw 'Next.js did not create out/index.html.' }
+            if (!(Test-Path 'out/pdf.worker.min.mjs')) { throw 'Static export is missing the PDF.js worker.' }
           }
           finally {
             Remove-Item Env:NEXT_DESKTOP_BUILD -ErrorAction SilentlyContinue
             if (Test-Path $disabled) {
               if (Test-Path $api) { Remove-Item $api -Recurse -Force }
-              Move-Item $disabled $api
+              Move-Item -LiteralPath $disabled -Destination $api
             }
           }
 
       - name: Install NSIS
         shell: pwsh
-        run: choco install nsis --yes --no-progress
+        run: |
+          $makensis = 'C:/Program Files (x86)/NSIS/makensis.exe'
+          if (!(Test-Path $makensis)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0 -and !(Test-Path $makensis)) { throw 'NSIS installation failed.' }
+          }
+          if (!(Test-Path $makensis)) { throw 'NSIS makensis.exe was not found after installation.' }
 
       - name: Download WebView2 desktop dependencies
         shell: pwsh
         run: |
           $pkg = Join-Path $env:RUNNER_TEMP 'webview2.nupkg'
-          $extract = Join-Path $env:RUNNER_TEMP 'webview2'
+          $extract = Join-Path $env:RUNNER_TEMP 'webview2-package'
           Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg' -OutFile $pkg
-          Expand-Archive $pkg $extract -Force
+          if (!(Test-Path $pkg)) { throw 'WebView2 NuGet package download failed.' }
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive -LiteralPath $pkg -DestinationPath $extract -Force
+          $core = Join-Path $extract 'lib/net462/Microsoft.Web.WebView2.Core.dll'
+          $forms = Join-Path $extract 'lib/net462/Microsoft.Web.WebView2.WinForms.dll'
+          $loader = Join-Path $extract 'runtimes/win-x64/native/WebView2Loader.dll'
+          foreach ($file in @($core, $forms, $loader)) { if (!(Test-Path $file)) { throw "Required WebView2 file is missing: $file" } }
           New-Item -ItemType Directory -Force 'dist/Folio/app' | Out-Null
-          Copy-Item 'out/*' 'dist/Folio/app/' -Recurse -Force
-          Copy-Item "$extract/lib/net462/Microsoft.Web.WebView2.Core.dll" 'dist/Folio/'
-          Copy-Item "$extract/lib/net462/Microsoft.Web.WebView2.WinForms.dll" 'dist/Folio/'
-          Copy-Item "$extract/runtimes/win-x64/native/WebView2Loader.dll" 'dist/Folio/'
-          Copy-Item 'public/favicon.ico' 'dist/folio.ico'
+          Copy-Item -Path 'out/*' -Destination 'dist/Folio/app/' -Recurse -Force
+          Copy-Item -LiteralPath $core -Destination 'dist/Folio/' -Force
+          Copy-Item -LiteralPath $forms -Destination 'dist/Folio/' -Force
+          Copy-Item -LiteralPath $loader -Destination 'dist/Folio/' -Force
+          Copy-Item -LiteralPath 'public/favicon.ico' -Destination 'dist/folio.ico' -Force
 
       - name: Compile the Windows application
         shell: pwsh
         run: |
-          $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-          if (!(Test-Path $csc)) { throw "C# compiler not found: $csc" }
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
           $source = Join-Path $PWD 'desktop/Folio.cs'
+          if (!(Test-Path $csc)) { throw "C# compiler not found: $csc" }
           if (!(Test-Path $source)) { throw "C# source file not found: $source" }
-          & $csc /nologo /target:winexe /platform:x64 /out:dist/Folio/Folio.exe /win32icon:dist/folio.ico /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:Microsoft.VisualBasic.dll /reference:dist/Folio/Microsoft.Web.WebView2.Core.dll /reference:dist/Folio/Microsoft.Web.WebView2.WinForms.dll $source
+          & $csc /nologo /target:winexe /platform:x64 /out:dist/Folio/Folio.exe /win32icon:dist/folio.ico /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:Microsoft.VisualBasic.dll /reference:dist/Folio/Microsoft.Web.WebView2.Core.dll /reference:dist/Folio/Microsoft.Web.WebView2.WinForms.dll $source
           if ($LASTEXITCODE -ne 0) { throw 'C# compilation failed.' }
+          if (!(Test-Path 'dist/Folio/Folio.exe')) { throw 'Folio.exe was not generated.' }
 
       - name: Build installer and portable ZIP
         shell: pwsh
         run: |
-          Copy-Item 'desktop/installer.nsi' 'dist/installer.nsi'
+          Copy-Item -LiteralPath 'desktop/installer.nsi' -Destination 'dist/installer.nsi' -Force
           Push-Location dist
           try {
             & 'C:/Program Files (x86)/NSIS/makensis.exe' /V2 installer.nsi
             if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed.' }
+            if (!(Test-Path 'Folio-Setup.exe')) { throw 'Folio-Setup.exe was not generated.' }
             Compress-Archive -Path 'Folio' -DestinationPath 'Folio-Portable.zip' -Force
+            if (!(Test-Path 'Folio-Portable.zip')) { throw 'Folio-Portable.zip was not generated.' }
           }
           finally { Pop-Location }
 
