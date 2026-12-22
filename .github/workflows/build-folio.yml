@@ -17,12 +17,9 @@ jobs:
         shell: pwsh
         run: |
           $zip = Get-ChildItem -Path $PWD -File -Filter '*.zip' |
-            Where-Object { $_.Name -match 'Folio.*\.zip|folio.*\.zip' } |
+            Where-Object { $_.Name -match '(?i)folio.*\.zip' } |
             Select-Object -First 1
-
-          if (-not $zip) {
-            throw 'No Folio project ZIP found in the repository root. Upload Folio-GitHub-Ready.zip first.'
-          }
+          if (-not $zip) { throw 'Upload Folio-GitHub-Ready.zip to the repository root first.' }
 
           $extract = Join-Path $env:RUNNER_TEMP 'folio-source'
           New-Item -ItemType Directory -Force $extract | Out-Null
@@ -31,20 +28,14 @@ jobs:
           $project = Get-ChildItem -Path $extract -Directory |
             Where-Object { Test-Path (Join-Path $_.FullName 'package.json') } |
             Select-Object -First 1
-
           if (-not $project) {
-            if (Test-Path (Join-Path $extract 'package.json')) {
-              $project = Get-Item $extract
-            } else {
-              throw 'Could not find package.json in the uploaded ZIP.'
-            }
+            if (Test-Path (Join-Path $extract 'package.json')) { $project = Get-Item $extract }
+            else { throw 'Could not find package.json inside the uploaded ZIP.' }
           }
 
           Get-ChildItem -LiteralPath $project.FullName -Force |
             Where-Object { $_.Name -ne '.git' } |
-            ForEach-Object {
-              Copy-Item -LiteralPath $_.FullName -Destination $PWD -Recurse -Force
-            }
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $PWD -Recurse -Force }
 
           if (!(Test-Path 'package.json')) { throw 'Project extraction did not produce package.json.' }
 
@@ -57,34 +48,51 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build offline desktop web app
+      - name: Build static desktop web app
         shell: pwsh
         run: |
+          # Keep disabled API routes OUTSIDE src/app. Next.js treats any folder
+          # inside src/app as a route, even if its name ends in .disabled.
           $api = Join-Path $PWD 'src/app/api'
-          $disabled = Join-Path $PWD 'src/app/api.__desktop_disabled'
-          if (Test-Path $disabled) { throw "Temporary API backup already exists: $disabled" }
-          if (Test-Path $api) { Move-Item $api $disabled }
+          $apiBackup = Join-Path $env:RUNNER_TEMP 'folio-api-disabled'
+          $config = Join-Path $PWD 'next.config.ts'
+          $configBackup = Join-Path $env:RUNNER_TEMP 'folio-next.config.ts'
+          if (Test-Path $apiBackup) { Remove-Item $apiBackup -Recurse -Force }
+          if (Test-Path $configBackup) { Remove-Item $configBackup -Force }
+
+          if (Test-Path $api) { Move-Item -LiteralPath $api -Destination $apiBackup }
+          Copy-Item -LiteralPath $config -Destination $configBackup -Force
+
           try {
-            $env:NEXT_DESKTOP_BUILD = '1'
+            @'
+          import type { NextConfig } from "next";
+          const nextConfig: NextConfig = { output: "export" };
+          export default nextConfig;
+          '@ | Set-Content -LiteralPath $config -Encoding utf8
+
             npm run build
-            if (!(Test-Path 'out/index.html')) { throw 'Next.js did not create out/index.html' }
+            if (!(Test-Path 'out/index.html')) {
+              throw 'Static export did not create out/index.html.'
+            }
           }
           finally {
-            Remove-Item Env:NEXT_DESKTOP_BUILD -ErrorAction SilentlyContinue
-            if (Test-Path $disabled) { Move-Item $disabled $api }
+            Copy-Item -LiteralPath $configBackup -Destination $config -Force
+            if (Test-Path $api) { Remove-Item $api -Recurse -Force }
+            if (Test-Path $apiBackup) { Move-Item -LiteralPath $apiBackup -Destination $api }
           }
 
       - name: Install NSIS
         shell: pwsh
         run: choco install nsis --yes --no-progress
 
-      - name: Download WebView2 desktop dependencies
+      - name: Prepare WebView2 desktop files
         shell: pwsh
         run: |
           $pkg = Join-Path $env:RUNNER_TEMP 'webview2.nupkg'
           $extract = Join-Path $env:RUNNER_TEMP 'webview2'
           Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.2903.40/microsoft.web.webview2.1.0.2903.40.nupkg' -OutFile $pkg
-          Expand-Archive $pkg $extract -Force
+          Expand-Archive -LiteralPath $pkg -DestinationPath $extract -Force
+
           New-Item -ItemType Directory -Force 'dist/Folio/app' | Out-Null
           Copy-Item 'out/*' 'dist/Folio/app/' -Recurse -Force
           Copy-Item "$extract/lib/net462/Microsoft.Web.WebView2.Core.dll" 'dist/Folio/'
@@ -92,13 +100,13 @@ jobs:
           Copy-Item "$extract/runtimes/win-x64/native/WebView2Loader.dll" 'dist/Folio/'
           Copy-Item 'public/favicon.ico' 'dist/folio.ico'
 
-      - name: Compile Windows application
+      - name: Compile Windows desktop application
         shell: pwsh
         run: |
           $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
           if (!(Test-Path $csc)) { throw "C# compiler not found: $csc" }
           & $csc /nologo /target:winexe /platform:x64 /out:dist/Folio/Folio.exe /win32icon:dist/folio.ico /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:Microsoft.VisualBasic.dll /reference:dist/Folio/Microsoft.Web.WebView2.Core.dll /reference:dist/Folio/Microsoft.Web.WebView2.WinForms.dll desktop/Folio.cs
-          if ($LASTEXITCODE -ne 0) { throw 'C# compilation failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'C# compilation failed.' }
 
       - name: Build installer and portable ZIP
         shell: pwsh
@@ -107,7 +115,7 @@ jobs:
           Push-Location dist
           try {
             & 'C:/Program Files (x86)/NSIS/makensis.exe' /V2 installer.nsi
-            if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed' }
+            if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed.' }
             Compress-Archive -Path 'Folio' -DestinationPath 'Folio-Portable.zip' -Force
           }
           finally { Pop-Location }
