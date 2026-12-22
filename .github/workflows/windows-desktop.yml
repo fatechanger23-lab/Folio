@@ -5,7 +5,7 @@ on:
   push:
     branches: [main, master]
     paths:
-      - 'Folio-GitHub-Ready.zip'
+      - 'Folio-GitHub-Ready*.zip'
       - 'src/**'
       - 'public/**'
       - 'desktop/**'
@@ -33,20 +33,48 @@ jobs:
       - name: Prepare source files
         shell: pwsh
         run: |
-          $archive = Join-Path $PWD 'Folio-GitHub-Ready.zip'
-          if (Test-Path $archive) {
-            Write-Host 'Using Folio-GitHub-Ready.zip as the source of truth.'
+          # Accept the original filename and Android/GitHub duplicate names such as
+          # Folio-GitHub-Ready(2).zip. Prefer the exact canonical filename when present.
+          $archives = @(Get-ChildItem -LiteralPath $PWD -File -Filter 'Folio-GitHub-Ready*.zip')
+          $archive = $null
+          $canonical = @($archives | Where-Object { $_.Name -eq 'Folio-GitHub-Ready.zip' })
+          if ($canonical.Count -eq 1) {
+            $archive = $canonical[0]
+          } elseif ($archives.Count -eq 1) {
+            $archive = $archives[0]
+          } elseif ($archives.Count -gt 1) {
+            $names = ($archives | ForEach-Object { $_.Name }) -join ', '
+            throw "More than one Folio source ZIP was found ($names). Keep only one Folio-GitHub-Ready*.zip file in the repository root."
+          }
+
+          if ($null -ne $archive) {
+            Write-Host "Using source archive: $($archive.Name)"
             $extract = Join-Path $env:RUNNER_TEMP 'folio-source'
             if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
-            Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
-            Get-ChildItem -LiteralPath $extract -Force |
+            Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force
+
+            # Support either a ZIP with files at its root or one enclosing folder.
+            $sourceRoot = $extract
+            if (!(Test-Path (Join-Path $sourceRoot 'package.json'))) {
+              $directories = @(Get-ChildItem -LiteralPath $extract -Directory)
+              if ($directories.Count -eq 1 -and (Test-Path (Join-Path $directories[0].FullName 'package.json'))) {
+                $sourceRoot = $directories[0].FullName
+              }
+            }
+            if (!(Test-Path (Join-Path $sourceRoot 'package.json'))) {
+              throw "The selected ZIP ($($archive.Name)) does not contain package.json at its root or inside one enclosing folder."
+            }
+
+            # Keep the workflow currently running; do not overwrite .github from the ZIP.
+            Get-ChildItem -LiteralPath $sourceRoot -Force |
               Where-Object { $_.Name -ne '.github' } |
               ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $PWD -Recurse -Force }
           } else {
-            Write-Host 'No source ZIP found; using source files already committed to the repository.'
+            Write-Host 'No Folio source ZIP found; checking for source files already committed to the repository.'
           }
-          foreach ($required in @('package.json', 'package-lock.json', 'next.config.ts', 'src/app/page.tsx', 'desktop/Folio.cs', 'desktop/installer.nsi')) {
-            if (!(Test-Path $required)) { throw "Required Folio source file is missing: $required" }
+
+          foreach ($required in @('package.json', 'package-lock.json', 'next.config.ts', 'src/app/page.tsx', 'desktop/Folio.cs', 'desktop/installer.nsi', 'scripts/sync-assets.mjs')) {
+            if (!(Test-Path $required)) { throw "Required Folio source file is missing: $required. Upload a Folio-GitHub-Ready*.zip file to the repository root." }
           }
 
       - name: Set up Node.js
@@ -159,3 +187,4 @@ jobs:
             dist/Folio-Portable.zip
           if-no-files-found: error
           retention-days: 30
+          
