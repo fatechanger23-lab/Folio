@@ -44,8 +44,8 @@ jobs:
         shell: pwsh
         run: |
           $api = Join-Path $PWD 'src/app/api'
-          $disabled = Join-Path $PWD 'src/app/api.__desktop_disabled'
-          if (Test-Path $disabled) { throw "Temporary API backup already exists: $disabled" }
+          $disabled = Join-Path $env:RUNNER_TEMP 'folio-api-disabled'
+          if (Test-Path $disabled) { Remove-Item $disabled -Recurse -Force }
           if (Test-Path $api) { Move-Item $api $disabled }
           try {
             $env:NEXT_DESKTOP_BUILD = '1'
@@ -54,7 +54,10 @@ jobs:
           }
           finally {
             Remove-Item Env:NEXT_DESKTOP_BUILD -ErrorAction SilentlyContinue
-            if (Test-Path $disabled) { Move-Item $disabled $api }
+            if (Test-Path $disabled) {
+              if (Test-Path $api) { Remove-Item $api -Recurse -Force }
+              Move-Item $disabled $api
+            }
           }
 
       - name: Install NSIS
@@ -106,4 +109,3 @@ jobs:
             dist/Folio-Portable.zip
           if-no-files-found: error
           retention-days: 30
-          
